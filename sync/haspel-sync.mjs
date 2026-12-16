@@ -37,15 +37,32 @@ const BASIS = resolve(args.basis || resolve(HERE, 'basis.txt'));
 const TEMPLATE = resolve(args.template || resolve(HERE, '../widget/haspelconfigurator.js'));
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const HEADERS = {
+  'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 HaspelconfiguratorSync/1.1',
+  'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  'accept-language': 'nl-NL,nl;q=0.9,en;q=0.8',
+  'cache-control': 'no-cache'
+};
+const diag = { logged: 0, statuses: {} };
 async function get(url, tries = 3) {
+  const full = url.startsWith('http') ? url : BASE + encodeURI(decodeURI(url));
   for (let t = 1; t <= tries; t++) {
     try {
-      const r = await fetch(url.startsWith('http') ? url : BASE + encodeURI(decodeURI(url)), {
-        headers: { 'user-agent': 'HaspelconfiguratorSync/1.0 (+contentbeheer hamerdirect.nl)', 'accept-language': 'nl-NL' } });
+      const r = await fetch(full, { headers: HEADERS, redirect: 'follow' });
+      diag.statuses[r.status] = (diag.statuses[r.status] || 0) + 1;
       if (r.ok) return await r.text();
       if (r.status === 404) return null;
-    } catch (e) { if (t === tries) throw e; }
-    await sleep(1000 * t);
+      if (diag.logged < 5) {
+        diag.logged++;
+        const body = (await r.text().catch(() => '')).replace(/\s+/g, ' ');
+        const title = (body.match(/<title[^>]*>([^<]*)/i) || [])[1] || '';
+        console.warn(`  ! HTTP ${r.status} voor ${full} | server: ${r.headers.get('server') || '-'} | titel: ${title.slice(0, 80)} | begin: ${body.slice(0, 160)}`);
+      }
+    } catch (e) {
+      if (diag.logged < 5) { diag.logged++; console.warn(`  ! Netwerkfout voor ${full}: ${e.message}`); }
+      if (t === tries) return null;
+    }
+    await sleep(1500 * t);
   }
   return null;
 }
@@ -161,6 +178,7 @@ async function main() {
     for (let p = 1; p <= MAX_PAGES; p++) {
       const html = await get(`${cat}?page=${p}`); if (!html) break;
       const links = listingLinks(html).filter(u => !EXCLUDE.test(u)); let nieuw = 0;
+      if (p === 1 && !links.length && diag.logged < 5) { diag.logged++; console.warn(`  ! Pagina geladen maar geen productlinks (${html.length} tekens) | titel: ${((html.match(/<title[^>]*>([^<]*)/i) || [])[1] || '').slice(0, 80)} | begin: ${html.replace(/\s+/g, ' ').slice(0, 160)}`); }
       for (const u of links) { if (!found.has(u)) { found.set(u, new Set()); nieuw++; } found.get(u).add(cat); }
       seen += links.length; if (!nieuw && p > 1) break; await sleep(DELAY_MS);
     }
@@ -173,7 +191,7 @@ async function main() {
     console.warn('  ! niet gelezen: ' + u); return null;
   })).filter(Boolean);
   const bySku = new Map(); products.forEach(p => { if (!bySku.has(p.sku)) bySku.set(p.sku, p); });
-  if (bySku.size < MIN_ITEMS) { console.error(`Slechts ${bySku.size} artikelen gevonden – vermoedelijk storing of gewijzigde site. Er wordt niets overschreven.`); process.exit(2); }
+  if (bySku.size < MIN_ITEMS) { console.error(`Slechts ${bySku.size} artikelen gevonden – vermoedelijk storing, blokkade of gewijzigde site. Er wordt niets overschreven.`); console.error('  HTTP-statussen: ' + JSON.stringify(diag.statuses)); process.exit(2); }
 
   // 3. samenvoegen: bekende artikelen behouden hun (handmatig gecontroleerde) classificatie
   const items = [], added = [], changed = [];
