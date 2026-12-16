@@ -26,7 +26,7 @@ const CATS = [
   '/vet-apparatuur/vethaspels/'
 ];
 const EXCLUDE = /veerbalancer|piusi|patron-18w|\/outlet\/|tankdoppen|doorstroommeters|elektrische-brandstofpomp/i;
-const CONCURRENCY = 3, DELAY_MS = 300, MAX_PAGES = 40;
+const CONCURRENCY = 2, DELAY_MS = 500, MAX_PAGES = 40;
 const MIN_ITEMS = 100; // veiligheidsgrens: bij minder resultaten wordt niets overschreven
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((a, v, i, arr) => {
@@ -43,16 +43,24 @@ const HEADERS = {
   'accept-language': 'nl-NL,nl;q=0.9,en;q=0.8',
   'cache-control': 'no-cache'
 };
-const diag = { logged: 0, statuses: {} };
-async function get(url, tries = 3) {
+// Sana stuurt soms een lege "schil" (alleen het paginasjabloon, ca. 6 kB) als het server-side renderen te lang duurt.
+// Zo'n antwoord tellen we als mislukt en vragen we na een pauze opnieuw op.
+const isShell = html => html.length < 30000 || !/<main[\s>]/i.test(html);
+const diag = { logged: 0, statuses: {}, shells: 0, shellRetriesOk: 0 };
+async function get(url, tries = 5) {
   const full = url.startsWith('http') ? url : BASE + encodeURI(decodeURI(url));
+  let hadShell = false;
   for (let t = 1; t <= tries; t++) {
     try {
       const r = await fetch(full, { headers: HEADERS, redirect: 'follow' });
       diag.statuses[r.status] = (diag.statuses[r.status] || 0) + 1;
-      if (r.ok) return await r.text();
       if (r.status === 404) return null;
-      if (diag.logged < 5) {
+      if (r.ok) {
+        const html = await r.text();
+        if (!isShell(html)) { if (hadShell) diag.shellRetriesOk++; return html; }
+        diag.shells++; hadShell = true;
+        if (t === tries && diag.logged < 5) { diag.logged++; console.warn(`  ! Na ${tries} pogingen alleen een lege pagina (${html.length} tekens): ${full}`); }
+      } else if (diag.logged < 5) {
         diag.logged++;
         const body = (await r.text().catch(() => '')).replace(/\s+/g, ' ');
         const title = (body.match(/<title[^>]*>([^<]*)/i) || [])[1] || '';
@@ -60,9 +68,8 @@ async function get(url, tries = 3) {
       }
     } catch (e) {
       if (diag.logged < 5) { diag.logged++; console.warn(`  ! Netwerkfout voor ${full}: ${e.message}`); }
-      if (t === tries) return null;
     }
-    await sleep(1500 * t);
+    if (t < tries) await sleep([2000, 5000, 10000, 20000][t - 1] || 20000);
   }
   return null;
 }
@@ -187,11 +194,11 @@ async function main() {
   // 2. productpagina's ophalen (prijs, voorraad, specificaties)
   const urls = [...found.keys()];
   const products = (await pool(urls, async u => {
-    for (let t = 1; t <= 3; t++) { try { const h = await get(u); const p = h && parseProduct(h, u); if (p) return p; } catch {} await sleep(1500 * t); }
+    for (let t = 1; t <= 2; t++) { try { const h = await get(u); const p = h && parseProduct(h, u); if (p) return p; } catch {} await sleep(3000 * t); }
     console.warn('  ! niet gelezen: ' + u); return null;
   })).filter(Boolean);
   const bySku = new Map(); products.forEach(p => { if (!bySku.has(p.sku)) bySku.set(p.sku, p); });
-  if (bySku.size < MIN_ITEMS) { console.error(`Slechts ${bySku.size} artikelen gevonden – vermoedelijk storing, blokkade of gewijzigde site. Er wordt niets overschreven.`); console.error('  HTTP-statussen: ' + JSON.stringify(diag.statuses)); process.exit(2); }
+  if (bySku.size < MIN_ITEMS) { console.error(`Slechts ${bySku.size} artikelen gevonden – vermoedelijk storing, blokkade of gewijzigde site. Er wordt niets overschreven.`); console.error('  HTTP-statussen: ' + JSON.stringify(diag.statuses) + ' · lege pagina\'s: ' + diag.shells); process.exit(2); }
 
   // 3. samenvoegen: bekende artikelen behouden hun (handmatig gecontroleerde) classificatie
   const items = [], added = [], changed = [];
@@ -224,6 +231,7 @@ async function main() {
     await mkdir(dirname(JS_OUT), { recursive: true }); await writeFile(JS_OUT, outJs);
     console.log('  widget geschreven: ' + JS_OUT);
   }
+  console.log(`  lege pagina's opnieuw opgevraagd: ${diag.shells} (waarvan daarna gelukt: ${diag.shellRetriesOk})`);
   console.log(`Klaar in ${Math.round((Date.now() - t0) / 1000)} s`);
 }
 main().catch(e => { console.error(e); process.exit(1); });
